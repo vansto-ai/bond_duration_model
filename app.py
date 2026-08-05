@@ -57,6 +57,7 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
+
 def initialize_session_state():
     """Initialize all session state variables"""
     defaults = {
@@ -67,6 +68,7 @@ def initialize_session_state():
         'n_components': 4,
         'min_leverage': 0.8,
         'max_leverage': 1.4,
+        'lambda_reg': 0.001,
         'duration_mapping': {
             "0-1Y": 0.5, "1-3Y": 2, "3-5Y": 4, "5-7Y": 6,
             "7-10Y": 8.5, "10-25Y": 15, "30Y": 25
@@ -76,6 +78,7 @@ def initialize_session_state():
     for key, value in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = value
+
 
 def main():
     # Initialize session state
@@ -173,6 +176,18 @@ def main():
             ) / 100
             st.session_state.max_leverage = max_leverage
         
+        # Lambda control for L2 regularization
+        with st.expander("🔒 正则化 (L2) 设置", expanded=True):
+            lambda_reg = st.number_input(
+                "L2 正则强度 (lambda)",
+                min_value=0.0,
+                max_value=1.0,
+                value=float(st.session_state.lambda_reg),
+                step=0.0001,
+                format="%.6f"
+            )
+            st.session_state.lambda_reg = float(lambda_reg)
+        
         # Duration mapping customization
         with st.expander("⏱️ 自定义期限久期映射（可选）", expanded=False):
             st.write("修改各期限的代表久期值（年）")
@@ -249,6 +264,8 @@ def main():
                 
                 pca_model = PCAModel(n_components=st.session_state.n_components)
                 cbond_pca, pca_info = pca_model.fit_transform(cbond_df)
+                # include scaler in pca_info for optimizer
+                pca_info['scaler'] = pca_model.scaler
                 
                 st.markdown('<div class="success-box">✅ PCA分析完成</div>', 
                            unsafe_allow_html=True)
@@ -267,10 +284,16 @@ def main():
                 optimizer = WeightOptimizer(
                     window_size=st.session_state.window_size,
                     min_leverage=st.session_state.min_leverage,
-                    max_leverage=st.session_state.max_leverage
+                    max_leverage=st.session_state.max_leverage,
+                    lambda_reg=st.session_state.lambda_reg
                 )
                 
-                position_df = optimizer.optimize_all_funds(fund_df, cbond_df)
+                position_df = optimizer.optimize_all_funds(fund_df, cbond_pca, pca_info, cbond_df=cbond_df)
+                # map R2 for compatibility
+                if 'R2_reconstruction' in position_df.columns:
+                    position_df['R2'] = position_df['R2_reconstruction'].fillna(position_df['R2_factor'])
+                else:
+                    position_df['R2'] = position_df['R2_factor']
                 
                 st.markdown('<div class="success-box">✅ 权重优化完成</div>', 
                            unsafe_allow_html=True)
@@ -308,7 +331,8 @@ def main():
                     'position': position_df,
                     'quality': quality_df,
                     'warnings': warnings_df,
-                    'pca_info': pca_info
+                    'pca_info': pca_info,
+                    'factors': cbond_pca
                 })
                 
                 st.session_state.results = {
@@ -317,6 +341,7 @@ def main():
                     'quality': quality_df,
                     'warnings': warnings_df,
                     'pca_info': pca_info,
+                    'factors': cbond_pca,
                     'fund_df': fund_df,
                     'cbond_df': cbond_df
                 }
