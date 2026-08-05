@@ -1,5 +1,6 @@
 """
 PCA主成分分析模块
+（扩展：在返回信息中包含 pca.components_ 和 explained_variance_，以便其它模块使用）
 """
 
 import numpy as np
@@ -29,13 +30,15 @@ class PCAModel:
         self.variance_ratio = None
         self.cumsum_ratio = None
         self.loadings = None
+        self.components = None
+        self.explained_variance = None
     
     def fit_transform(self, cbond_df):
         """
         拟合PCA模型并转换数据
         
         Args:
-            cbond_df: 中债期限指数数据
+            cbond_df: 中债期限指数数据（包含日期与期限列）
             
         Returns:
             tuple: (转换后的数据, PCA信息字典)
@@ -54,9 +57,11 @@ class PCAModel:
         # 计算方差解释比例
         self.variance_ratio = self.pca.explained_variance_ratio_
         self.cumsum_ratio = np.cumsum(self.variance_ratio)
+        self.explained_variance = self.pca.explained_variance_
+        self.components = self.pca.components_  # shape (n_components, n_terms)
         
-        # 获取因子载荷
-        self.loadings = self.pca.components_.T * np.sqrt(self.pca.explained_variance_)
+        # 获取因子载荷（保留原有 loadings 计算以兼容旧代码）
+        self.loadings = self.components.T * np.sqrt(self.explained_variance)
         
         # 创建输出DataFrame
         pca_df = pd.DataFrame(
@@ -73,7 +78,9 @@ class PCAModel:
         info = {
             'variance_ratio': self.variance_ratio,
             'cumsum_ratio': self.cumsum_ratio,
-            'loadings': self.loadings,
+            'loadings': self.loadings,             # shape (n_terms, n_components)
+            'components': self.components,         # shape (n_components, n_terms)
+            'explained_variance': self.explained_variance,
             'terms': self.CBOND_TERMS,
             'n_components': self.n_components
         }
