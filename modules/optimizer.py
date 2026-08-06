@@ -1,6 +1,9 @@
 """
 期限权重优化模块（PCA 因子回归 -> 载荷反推期限权重，含 L2 正则）
 并行化 per-fund 处理以加速计算
+
+更新：加入软约束 (sum 偏离目标) 与时间平滑惩罚，支持 alpha (soft-sum 强度)、
+target_leverage（目标总仓位）和 beta（时间平滑强度）。保持与之前的尺度提取兼容性。
 """
 
 import numpy as np
@@ -25,9 +28,21 @@ def _ols_with_intercept_worker(Y, X):
     return intercept, betas, r2
 
 
-def _recover_weights_worker(A_scaled, b, prev_w, min_leverage, max_leverage, lambda_reg):
+def _recover_weights_worker(A_scaled, b, prev_w, min_leverage, max_leverage, lambda_reg,
+                            alpha=0.0, target_leverage=1.0, beta=0.0):
     """
-    Worker version of recover weights. Returns (w, success)
+    Worker version of recover weights with soft-sum penalty and temporal smoothing.
+    Returns (w, success)
+
+    Parameters:
+    - A_scaled: (n_components, n_terms)
+    - b: exposures vector (n_components,)
+    - prev_w: previous weights (n_terms,) or None
+    - min_leverage, max_leverage: hard bounds on sum(w) still enforced as inequalities
+    - lambda_reg: L2 regularization weight
+    - alpha: penalty weight for (sum(w) - target_leverage)^2
+    - target_leverage: desired total leverage (e.g., 1.0)
+    - beta: temporal smoothing weight for ||w - prev_w||^2
     """
     n_comp, n_terms = A_scaled.shape
 
@@ -35,15 +50,23 @@ def _recover_weights_worker(A_scaled, b, prev_w, min_leverage, max_leverage, lam
         r = A_scaled.dot(w) - b
         rss = float(r.dot(r))
         reg = lambda_reg * float(w.dot(w)) if lambda_reg > 0 else 0.0
-        return rss + reg
+        pen_sum = alpha * float((w.sum() - target_leverage) ** 2) if alpha != 0.0 else 0.0
+        pen_temp = float(beta * np.sum((w - prev_w) ** 2)) if (beta != 0.0 and prev_w is not None) else 0.0
+        return rss + reg + pen_sum + pen_temp
 
     def grad(w):
         r = A_scaled.dot(w) - b
         g = 2.0 * A_scaled.T.dot(r)
         if lambda_reg > 0:
             g = g + 2.0 * lambda_reg * w
+        if alpha != 0.0:
+            # derivative of alpha*(sum(w)-target)^2 wrt w is 2*alpha*(sum(w)-target)*1_vector
+            g = g + 2.0 * alpha * (w.sum() - target_leverage) * np.ones_like(w)
+        if beta != 0.0 and prev_w is not None:
+            g = g + 2.0 * beta * (w - prev_w)
         return g
 
+    # initial guess (least squares or uniform)
     try:
         w0, *_ = np.linalg.lstsq(A_scaled, b, rcond=None)
         w0 = np.asarray(w0).reshape(-1)
@@ -74,6 +97,7 @@ def _recover_weights_worker(A_scaled, b, prev_w, min_leverage, max_leverage, lam
     except Exception as e:
         logger.exception(f"Optimization exception in worker: {e}")
 
+    # fallback least-squares + projection
     try:
         w_ls, *_ = np.linalg.lstsq(A_scaled, b, rcond=None)
         w = np.clip(w_ls.reshape(-1), 0.0, None)
@@ -95,10 +119,12 @@ def _recover_weights_worker(A_scaled, b, prev_w, min_leverage, max_leverage, lam
 def _process_fund_task(args):
     """
     args tuple:
-      (fund_id, group_df, A_scaled, terms, n_components, window_size, min_leverage, max_leverage, lambda_reg)
+      (fund_id, group_df, A_scaled, terms, n_components, window_size, min_leverage,
+       max_leverage, lambda_reg, alpha, target_leverage, beta)
     Returns DataFrame for the fund
     """
-    (fund_id, group_df, A_scaled, terms, n_components, window_size, min_leverage, max_leverage, lambda_reg) = args
+    (fund_id, group_df, A_scaled, terms, n_components, window_size,
+     min_leverage, max_leverage, lambda_reg, alpha, target_leverage, beta) = args
     group = group_df.sort_values('date').reset_index(drop=True)
     T = len(group)
     results = []
@@ -114,7 +140,9 @@ def _process_fund_task(args):
         F_window = window[[f'PC{i+1}' for i in range(n_components)]].values
 
         _, b_vec, r2_factor = _ols_with_intercept_worker(y_window, F_window)
-        w, success = _recover_weights_worker(A_scaled, b_vec, prev_w, min_leverage, max_leverage, lambda_reg)
+        w, success = _recover_weights_worker(A_scaled, b_vec, prev_w,
+                                             min_leverage, max_leverage, lambda_reg,
+                                             alpha=alpha, target_leverage=target_leverage, beta=beta)
 
         if all(term in window.columns for term in terms):
             X_window = window[terms].values
@@ -147,13 +175,17 @@ def _process_fund_task(args):
 class WeightOptimizer:
     """权重优化类（基于 PCA 因子回归 + 载荷反推），支持并行化"""
 
-    def __init__(self, window_size=60, min_leverage=0.8, max_leverage=1.4, lambda_reg=0.0, n_jobs=None):
+    def __init__(self, window_size=60, min_leverage=0.8, max_leverage=1.4, lambda_reg=0.0, n_jobs=None,
+                 target_leverage=1.0, alpha=0.0, beta=0.0):
         """
         Args:
             window_size: 滚动窗口大小（交易日）
             min_leverage, max_leverage: 仓位上下界（sum(weights)）
             lambda_reg: L2 正则强度（对原始权重 w）
             n_jobs: 并行进程数，None 表示 cpu_count()-1（至少1）
+            target_leverage: 软约束目标总仓位（例如 1.0）
+            alpha: 软约束强度（0 表示关闭）
+            beta: 时间平滑强度（0 表示关闭）
         """
         self.window_size = int(window_size)
         self.min_leverage = float(min_leverage)
@@ -163,6 +195,9 @@ class WeightOptimizer:
             self.n_jobs = max(1, cpu_count() - 1)
         else:
             self.n_jobs = int(n_jobs)
+        self.target_leverage = float(target_leverage)
+        self.alpha = float(alpha)
+        self.beta = float(beta)
 
     def optimize_all_funds(self, fund_df, factors_df, pca_info, cbond_df=None):
         """
@@ -207,7 +242,8 @@ class WeightOptimizer:
         tasks = []
         for fid, g in groups:
             tasks.append((fid, g, A_scaled, terms, n_components, self.window_size,
-                          self.min_leverage, self.max_leverage, self.lambda_reg))
+                          self.min_leverage, self.max_leverage, self.lambda_reg,
+                          self.alpha, self.target_leverage, self.beta))
 
         results = []
         if len(tasks) == 0:
