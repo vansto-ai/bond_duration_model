@@ -178,12 +178,24 @@ class WeightOptimizer:
         if len(terms) != n_terms:
             raise ValueError("length of pca_info['terms'] must equal number of columns in components")
 
-        if 'scaler' in pca_info and hasattr(pca_info['scaler'], 'scale_'):
-            scale = np.asarray(pca_info['scaler'].scale_).reshape(-1)
-        elif cbond_df is not None:
-            scale = cbond_df[terms].std(ddof=0).values.reshape(-1)
+        # Robust scale extraction: support StandardScaler (scale_ as std) or fallback to computing std from cbond_df.
+        scaler = pca_info.get('scaler', None)
+        if scaler is not None:
+            # Heuristic: StandardScaler has 'scale_' and 'mean_' and typically does not have 'min_'
+            if hasattr(scaler, 'scale_') and hasattr(scaler, 'mean_') and not hasattr(scaler, 'min_'):
+                scale = np.asarray(scaler.scale_).reshape(-1)
+            else:
+                # For MinMaxScaler or other scalers, derive scale from raw cbond_df if available
+                if cbond_df is not None:
+                    scale = cbond_df[terms].std(ddof=0).values.reshape(-1)
+                else:
+                    raise ValueError("pca_info contains a non-standard scaler; cbond_df is required to compute std")
         else:
-            raise ValueError("pca_info must include scaler or cbond_df must be provided to compute std")
+            # No scaler provided: compute std from cbond_df
+            if cbond_df is not None:
+                scale = cbond_df[terms].std(ddof=0).values.reshape(-1)
+            else:
+                raise ValueError("pca_info must include scaler or cbond_df must be provided to compute std")
 
         A_scaled = components * scale.reshape(1, -1)
 
