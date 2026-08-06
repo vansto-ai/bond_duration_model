@@ -72,7 +72,11 @@ def initialize_session_state():
         'duration_mapping': {
             "0-1Y": 0.5, "1-3Y": 2, "3-5Y": 4, "5-7Y": 6,
             "7-10Y": 8.5, "10-25Y": 15, "30Y": 25
-        }
+        },
+        # new optimizer tuning params
+        'target_leverage': 1.0,
+        'alpha': 0.0,
+        'beta': 0.0
     }
     
     for key, value in defaults.items():
@@ -188,6 +192,39 @@ def main():
             )
             st.session_state.lambda_reg = float(lambda_reg)
         
+        # Soft-sum penalty and temporal smoothing settings
+        with st.expander("🔧 权重约束与平滑设置", expanded=True):
+            st.write("用于避免权重被压到下界的软约束和时间平滑项")
+            target_leverage = st.number_input(
+                "目标总仓位 (target_leverage)",
+                min_value=0.0,
+                max_value=2.0,
+                value=float(st.session_state.target_leverage),
+                step=0.01,
+                format="%.2f"
+            )
+            st.session_state.target_leverage = float(target_leverage)
+
+            alpha = st.number_input(
+                "软约束强度 alpha (penalty on (sum(w)-target)^2)",
+                min_value=0.0,
+                max_value=10.0,
+                value=float(st.session_state.alpha),
+                step=0.0001,
+                format="%.6f"
+            )
+            st.session_state.alpha = float(alpha)
+
+            beta = st.number_input(
+                "时间平滑强度 beta (penalty on ||w - prev_w||^2)",
+                min_value=0.0,
+                max_value=10.0,
+                value=float(st.session_state.beta),
+                step=0.0001,
+                format="%.6f"
+            )
+            st.session_state.beta = float(beta)
+        
         # Duration mapping customization
         with st.expander("⏱️ 自定义期限久期映射（可选）", expanded=False):
             st.write("修改各期限的代表久期值（年）")
@@ -220,6 +257,14 @@ def main():
             st.metric("最低仓位", f"{min_leverage*100:.0f}%")
         with col4:
             st.metric("最高仓位", f"{max_leverage*100:.0f}%")
+        
+        col5, col6, col7 = st.columns(3)
+        with col5:
+            st.metric("目标总仓位", f"{st.session_state.target_leverage:.2f}")
+        with col6:
+            st.metric("alpha", f"{st.session_state.alpha:.6f}")
+        with col7:
+            st.metric("beta", f"{st.session_state.beta:.6f}")
     
     with tab3:
         st.subheader("第三步：运行分析")
@@ -285,7 +330,10 @@ def main():
                     window_size=st.session_state.window_size,
                     min_leverage=st.session_state.min_leverage,
                     max_leverage=st.session_state.max_leverage,
-                    lambda_reg=st.session_state.lambda_reg
+                    lambda_reg=st.session_state.lambda_reg,
+                    target_leverage=st.session_state.target_leverage,
+                    alpha=st.session_state.alpha,
+                    beta=st.session_state.beta
                 )
                 
                 position_df = optimizer.optimize_all_funds(fund_df, cbond_pca, pca_info, cbond_df=cbond_df)
