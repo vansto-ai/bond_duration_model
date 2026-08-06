@@ -1,11 +1,13 @@
 """
 PCA主成分分析模块
 （扩展：在返回信息中包含 pca.components_ 和 explained_variance_，以便其它模块使用）
+
+说明更新：将原先的 StandardScaler（零均值单位方差标准化）替换为 MinMaxScaler（归一化到指定区间，默认 [0,1]），以满足归一化需求。
 """
 
 import numpy as np
 import pandas as pd
-from sklearn.preprocessing import StandardScaler
+from sklearn.preprocessing import MinMaxScaler
 from sklearn.decomposition import PCA
 import logging
 
@@ -46,8 +48,9 @@ class PCAModel:
         # 提取期限收益数据
         X = cbond_df[self.CBOND_TERMS].values
         
-        # 标准化
-        self.scaler = StandardScaler()
+        # 归一化（Min-Max）
+        # 将每一列缩放到 [0, 1]（默认），以消除量纲差异
+        self.scaler = MinMaxScaler(feature_range=(0, 1))
         X_scaled = self.scaler.fit_transform(X)
         
         # PCA分析
