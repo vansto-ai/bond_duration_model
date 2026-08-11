@@ -216,11 +216,12 @@ class WeightOptimizer:
         # Robust scale extraction: support StandardScaler (scale_ as std) or fallback to computing std from cbond_df.
         scaler = pca_info.get('scaler', None)
         if scaler is not None:
-            # Heuristic: StandardScaler has 'scale_' and 'mean_' and typically does not have 'min_'
-            if hasattr(scaler, 'scale_') and hasattr(scaler, 'mean_') and not hasattr(scaler, 'min_'):
+            # If scaler has scale_ (StandardScaler), use it directly.
+            if hasattr(scaler, 'scale_') and hasattr(scaler, 'mean_'):
                 scale = np.asarray(scaler.scale_).reshape(-1)
             else:
-                # For MinMaxScaler or other scalers, derive scale from raw cbond_df if available
+                # For non-Standard scalers (e.g. MinMaxScaler), derive an approximate scale from raw cbond_df if available.
+                # We prefer the empirical std as the meaningful "scale" for mapping back to raw returns.
                 if cbond_df is not None:
                     scale = cbond_df[terms].std(ddof=0).values.reshape(-1)
                 else:
@@ -232,7 +233,14 @@ class WeightOptimizer:
             else:
                 raise ValueError("pca_info must include scaler or cbond_df must be provided to compute std")
 
-        A_scaled = components * scale.reshape(1, -1)
+        # Protect against zeros in scale (tiny epsilon)
+        eps = 1e-12
+        scale = np.where(scale <= 0, eps, scale)
+
+        # IMPORTANT: components are for the standardized space; to map to raw-return coefficients
+        # we must divide components by the per-term scale (not multiply).
+        # components shape: (n_components, n_terms)
+        A_scaled = components / scale.reshape(1, -1)
 
         merged_all = fund_df.merge(factors_df, on='date', how='inner')
 
